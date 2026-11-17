@@ -2,7 +2,7 @@
  * Render assets/richmenu.png (2500x1686) for the owner rich menu.
  *
  * Run locally (sharp is a devDependency; Thai text needs the local
- * Windows fonts, so this never runs in the Docker image):
+ * Windows fonts, so this never runs in production):
  *   npx tsx scripts/richmenu-image.ts
  *
  * Commit the resulting PNG. scripts/setup-richmenu.ts uploads it.

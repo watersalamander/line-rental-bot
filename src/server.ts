@@ -3,7 +3,7 @@ import { config } from './config';
 import { buildApp } from './app';
 import { startScheduler } from './scheduler';
 
-// Long-lived server entry point (local dev, Docker). Production runs on AWS
+// Long-lived server entry point (local dev). Production runs on AWS
 // Lambda via lambda.ts instead.
 async function main(): Promise<void> {
   const app = await buildApp({ publicDir: join(__dirname, '..', 'public') });

@@ -34,7 +34,7 @@ server with the in-process scheduler.
 
 ### 2. GitHub repo settings (Settings → Secrets and variables → Actions)
 
-**Secrets** (same values as the Railway variables / your prod `.env`):
+**Secrets** (same values as your prod `.env`):
 
 | Secret | Notes |
 | --- | --- |
@@ -66,7 +66,7 @@ Flex cards (slip receipt, reminder, setup) need absolute image URLs, and the URL
 isn't known until the first deploy. Set the GitHub variable `PUBLIC_BASE_URL` to the
 Function URL **without the trailing slash**, then run the workflow again.
 
-### 5. Cut over from Railway (do this yourself in the LINE console)
+### 5. Point LINE at Lambda (do this yourself in the LINE console)
 1. **Messaging API channel → Webhook settings → make sure "Webhook redelivery" is
    OFF.** On Lambda the bot processes an event *before* acknowledging it (the
    container freezes once it responds), so a slip read can take several seconds;
@@ -75,13 +75,9 @@ Function URL **without the trailing slash**, then run the workflow again.
 3. **LINE Login channel → your LIFF app → Endpoint URL** → `<Function URL>liff/`.
 4. Test in LINE: `/status` in the 1:1 chat, open the dashboard from the rich menu,
    send a slip in a bound group (the receipt card should show its image).
-5. Once happy, **stop/delete the Railway service** so only one scheduler exists.
-   (Running both for a day is harmless — every push is deduped in `job_runs` — but
-   there's no reason to keep paying.)
 
-**Rollback:** point the webhook + LIFF endpoint back at the Railway domain. The
-`Dockerfile` and `railway.json` stay in the repo for that reason; delete them once
-Lambda has run cleanly for a while.
+The old Railway deployment was retired and its project deleted on 2026-11-17, so
+Lambda is the only production host (and the only scheduler).
 
 ---
 

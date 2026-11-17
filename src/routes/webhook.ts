@@ -4,7 +4,7 @@ import { config } from '../config';
 import { handleEvent } from '../line/handleEvent';
 import { notifyError } from '../services/alerts';
 
-// Set by the Lambda runtime; absent on a long-lived server (local dev, Docker).
+// Set by the Lambda runtime; absent on a long-lived server (local dev).
 const IS_LAMBDA = process.env.AWS_LAMBDA_FUNCTION_NAME !== undefined;
 
 // Fastify request augmented with the raw JSON string captured by the content-type parser.

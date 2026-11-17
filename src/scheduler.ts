@@ -16,7 +16,7 @@ import type { Landlord } from './db/types';
 // ─────────────────────────────────────────────────────────────
 // Phase 5 — cron on Thai wall-clock time. A job fires on the first
 // tick at/after its target time. Ticks come from an in-process
-// timer (startScheduler — local dev / Docker) or from EventBridge
+// timer (startScheduler — local dev) or from EventBridge
 // invoking the Lambda (runScheduledJobs — production).
 // Job-level dedupe is in-memory and marked only on SUCCESS, so a
 // failed job retries next tick and a restart re-runs at most one

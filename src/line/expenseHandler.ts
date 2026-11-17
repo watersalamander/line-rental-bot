@@ -18,6 +18,7 @@ import {
   type ExpenseRow,
   type TxnCategory,
 } from '../services/expenses';
+import { syncManualRentSettlement, type ManualRentSettlement } from '../services/reconcile';
 import type { Property } from '../db/types';
 
 // Postback data formats (≤300 chars per LINE):
@@ -217,10 +218,20 @@ async function askCategory(replyToken: string, txnId: string, amount: number, di
   await replyMessages(replyToken, [{ type: 'text', text: question, quickReply: { items } }]);
 }
 
-function confirmText(expense: ExpenseRow): string {
+function confirmText(expense: ExpenseRow, rent: ManualRentSettlement | null = null): string {
   const where = expense.property ? propertyLabelOrRoom(expense.property) : 'ทั่วไป';
   const cat = CATEGORY_TH[expense.category as TxnCategory] ?? expense.category;
-  return `✓ บันทึก${expense.direction === 'in' ? 'รายรับ' : 'รายจ่าย'} ${baht(expense.amount)} — ${where} · ${cat}`;
+  const base = `✓ บันทึก${expense.direction === 'in' ? 'รายรับ' : 'รายจ่าย'} ${baht(expense.amount)} — ${where} · ${cat}`;
+  return rent ? `${base}
+${rentNote(rent)}` : base;
+}
+
+/** Second line after a manual ค่าเช่า: what happened to the unit's invoice. */
+function rentNote(r: ManualRentSettlement): string {
+  if (!r.period) return 'ไม่มียอดค่าเช่าค้างชำระ — บันทึกเป็นรายรับล่วงหน้าครับ';
+  if (r.remaining > 0) return `หักยอดค่าเช่างวด ${r.period} แล้ว — ยังค้าง ${baht(r.remaining)}`;
+  const over = r.overpaidBy > 0 ? ` (เกิน ${baht(r.overpaidBy)})` : '';
+  return `ชำระค่าเช่างวด ${r.period} ครบแล้ว${over} — หยุดแจ้งเตือนห้องนี้ครับ 🔕`;
 }
 
 /** Postbacks from the two quick-reply steps above. */
@@ -240,13 +251,15 @@ export async function handleExpensePostback(event: PostbackEvent): Promise<void>
       // is a no-op write; picking income flips it. Either way we get the row
       // (and its amount) back for the next step.
       const expense = await setTransactionDirection(txnId, landlord.id, direction);
+      await syncManualRentSettlement(txnId, landlord.id); // flipped away from rent → undo settlement
       return askProperty(replyToken, landlord.id, txnId, expense.amount, false, direction === 'in' ? 'i' : 'o');
     }
     if (data.startsWith(EXP_PROP_PREFIX)) {
       const [txnId, propId, flag, dir] = data.slice(EXP_PROP_PREFIX.length).split(':');
       if (!txnId || !propId) return;
       const expense = await setExpenseProperty(txnId, landlord.id, propId === 'none' ? null : propId);
-      if (flag === '1') return replyText(replyToken, confirmText(expense));
+      const rent = await syncManualRentSettlement(txnId, landlord.id); // room changed → move settlement
+      if (flag === '1') return replyText(replyToken, confirmText(expense, rent));
       return askCategory(replyToken, txnId, expense.amount, dir === 'i' ? 'i' : 'o');
     }
     if (data.startsWith(EXP_CAT_PREFIX)) {
@@ -254,7 +267,8 @@ export async function handleExpensePostback(event: PostbackEvent): Promise<void>
       const known = [...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES] as readonly string[];
       if (!txnId || !category || !known.includes(category)) return;
       const expense = await setExpenseCategory(txnId, landlord.id, category as TxnCategory);
-      return replyText(replyToken, confirmText(expense));
+      const rent = await syncManualRentSettlement(txnId, landlord.id);
+      return replyText(replyToken, confirmText(expense, rent));
     }
   } catch (err) {
     console.error('[expense] postback failed', err);

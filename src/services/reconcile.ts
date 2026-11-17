@@ -157,6 +157,119 @@ export async function reconcileSlip(params: ReconcileParams): Promise<ReconResul
   return { status: 'partial', amount, late, suspect, unit, period: invoice.period_month, remaining: Number((due - newPaid).toFixed(2)) };
 }
 
+// ─────────────────────────────────────────────────────────────
+// Manual rent. When a tenant pays without posting a slip, the owner logs it
+// in their 1:1 chat (amount → รายรับ → ห้อง → ค่าเช่า). That row must settle
+// the unit's invoice exactly like a slip would — otherwise the invoice stays
+// unpaid and the reminder digest keeps nagging about rent already received.
+// ─────────────────────────────────────────────────────────────
+
+export interface ManualRentSettlement {
+  unit: string;
+  period: string | null; // null → no open invoice to settle (prepayment)
+  remaining: number; // still owed on that invoice after this payment
+  overpaidBy: number;
+}
+
+interface ManualTxnRow {
+  id: string;
+  direction: 'in' | 'out';
+  category: string;
+  amount: number;
+  source: 'slip' | 'manual';
+  property_id: string | null;
+  lease_id: string | null;
+  invoice_id: string | null;
+}
+
+/** Active lease on a property (overlapping leases are rejected, so at most one). */
+async function findActiveLeaseForProperty(propertyId: string): Promise<(Lease & { property: Property }) | null> {
+  const { data, error } = await db
+    .from('leases')
+    .select('*, property:properties(*)')
+    .eq('property_id', propertyId)
+    .eq('status', 'active')
+    .order('start_date', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(`findActiveLeaseForProperty: ${error.message}`);
+  return (data as (Lease & { property: Property }) | null) ?? null;
+}
+
+/** Take a previously settled manual payment back off its invoice. */
+async function unsettleInvoice(invoiceId: string, amount: number): Promise<void> {
+  const { data, error } = await db.from('invoices').select().eq('id', invoiceId).maybeSingle();
+  if (error) throw new Error(`unsettleInvoice: ${error.message}`);
+  const inv = data as Invoice | null;
+  if (!inv) return; // invoice deleted in the meantime — nothing to undo
+  const paid = Math.max(Number(inv.paid_amount) - amount, 0);
+  let status = invoiceStatusFor(paid, Number(inv.amount_due));
+  // Keep the cron's overdue marker rather than resetting it to 'open'.
+  if (status === 'open' && inv.status === 'overdue') status = 'overdue';
+  await updateInvoice(inv.id, paid, status);
+}
+
+/**
+ * Bring a manually logged transaction's invoice link in line with what it
+ * currently is. Idempotent and safe to call after every edit step:
+ *   - linked before → undo that settlement first (category/room may have changed);
+ *   - now manual income · ค่าเช่า · on a room → settle the oldest open invoice of
+ *     the room's active lease (FIFO, same as slips).
+ * Returns the settlement when the row ends up as rent, null otherwise.
+ */
+export async function syncManualRentSettlement(
+  txnId: string,
+  landlordId: string,
+): Promise<ManualRentSettlement | null> {
+  const { data, error } = await db
+    .from('transactions')
+    .select('id, direction, category, amount, source, property_id, lease_id, invoice_id')
+    .eq('id', txnId)
+    .eq('landlord_id', landlordId)
+    .maybeSingle();
+  if (error) throw new Error(`syncManualRentSettlement: ${error.message}`);
+  const txn = data as ManualTxnRow | null;
+  if (!txn || txn.source !== 'manual') return null; // slip rows are reconcileSlip's job
+  const amount = Number(txn.amount);
+
+  if (txn.invoice_id) await unsettleInvoice(txn.invoice_id, amount);
+
+  const isRent = txn.direction === 'in' && txn.category === 'rent' && !!txn.property_id;
+  const lease = isRent ? await findActiveLeaseForProperty(txn.property_id as string) : null;
+  const invoice = lease ? await findOldestOpenInvoice(lease.id) : null;
+
+  let settlement: ManualRentSettlement | null = null;
+  if (lease && invoice) {
+    const due = Number(invoice.amount_due);
+    const newPaid = Number(invoice.paid_amount) + amount;
+    await updateInvoice(invoice.id, newPaid, invoiceStatusFor(newPaid, due));
+    settlement = {
+      unit: unitLabel(lease, lease.property),
+      period: invoice.period_month,
+      remaining: Number(Math.max(due - newPaid, 0).toFixed(2)),
+      overpaidBy: Number(Math.max(newPaid - due, 0).toFixed(2)),
+    };
+  } else if (lease) {
+    settlement = { unit: unitLabel(lease, lease.property), period: null, remaining: 0, overpaidBy: 0 };
+  }
+
+  const leaseId = lease?.id ?? null;
+  const invoiceId = invoice?.id ?? null;
+  if (leaseId !== txn.lease_id || invoiceId !== txn.invoice_id) {
+    const { error: upErr } = await db
+      .from('transactions')
+      .update({ lease_id: leaseId, invoice_id: invoiceId })
+      .eq('id', txn.id);
+    if (upErr) throw new Error(`syncManualRentSettlement/link: ${upErr.message}`);
+  }
+  if (settlement) {
+    console.log(
+      `[rent] manual ${amount} txn=${txn.id} → ${settlement.unit} ${settlement.period ?? '(no open invoice)'} remaining=${settlement.remaining}`,
+    );
+  }
+  return settlement;
+}
+
 function isLate(txnIso: string, dueDate: string): boolean {
   const slipDate = txnIso.slice(0, 10); // YYYY-MM-DD (Thai local from vendor)
   return /^\d{4}-\d{2}-\d{2}$/.test(slipDate) && slipDate > dueDate;

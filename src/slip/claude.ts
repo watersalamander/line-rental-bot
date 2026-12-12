@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { config } from '../config';
 import { normalizeModelIso, parseThaiSlipDate, stripInvisible } from './thaiDate';
+import { looksLikeAccountNumber } from './ref';
 import type { SlipData, SlipVerifier, VerifyOutcome } from './types';
 
 // Structured-output schema the model must return. All fields required; unknown
@@ -23,7 +24,13 @@ const SLIP_SCHEMA = {
   properties: {
     is_slip: { type: 'boolean', description: 'true only if this is a Thai bank / e-wallet transfer slip' },
     amount: { type: 'number', description: 'transfer amount in THB; 0 if unreadable' },
-    trans_ref: { type: 'string', description: 'transaction reference / รหัสอ้างอิง exactly as printed; "" if none' },
+    trans_ref: {
+      type: 'string',
+      description:
+        'the TRANSACTION reference (รหัสอ้างอิง / เลขที่รายการ / Ref No.) exactly as printed; "" if the slip ' +
+        'has none. NEVER a bank account number (เลขที่บัญชี, e.g. 123-4-56789-0 or xxx-x-x5678-x), ' +
+        'PromptPay ID or phone number',
+    },
     trans_datetime_text: {
       type: 'string',
       description:
@@ -58,7 +65,8 @@ interface SlipFields {
 const PROMPT =
   'This image should be a Thai bank or e-wallet money-transfer slip. Read it and ' +
   'extract the fields defined by the schema. Read Thai text accurately. Use the ' +
-  'exact transaction reference number printed on the slip. Copy the printed date/time ' +
+  'exact transaction reference number printed on the slip — not an account number; if ' +
+  'the slip shows no transaction reference, leave trans_ref empty. Copy the printed date/time ' +
   'into trans_datetime_text character for character WITHOUT converting anything — ' +
   'Thai month abbreviations look similar (มี.ค. / เม.ย. / มิ.ย.), so transcribe carefully. ' +
   'If the image is not a transfer slip, set is_slip=false and leave the other fields ' +
@@ -107,7 +115,14 @@ export class ClaudeVisionVerifier implements SlipVerifier {
     }
 
     // Zero-width chars sneak into OCR'd refs and would defeat the dedupe index.
-    const transRef = stripInvisible(fields.trans_ref).replace(/\s+/g, '');
+    let transRef = stripInvisible(fields.trans_ref).replace(/\s+/g, '');
+    // The model sometimes returns the sender's account number as the ref. That
+    // number is the same on every slip from that account, so next month's slip
+    // would be rejected as a "duplicate". Treat it as no ref.
+    if (looksLikeAccountNumber(transRef)) {
+      console.warn(`[slip] trans_ref ${JSON.stringify(transRef)} looks like an account number — ignoring it`);
+      transRef = '';
+    }
 
     // Date: parse the verbatim printed text ourselves (models botch Buddhist-era
     // conversion and Thai month abbreviations); model ISO is only a fallback.
@@ -129,9 +144,10 @@ export class ClaudeVisionVerifier implements SlipVerifier {
       return { ok: false, kind: 'not_a_slip', message: 'image is not a payment slip', raw: fields };
     }
 
-    // It looks like a slip, but we can't reconcile without an amount and a
-    // dedupe ref — surface it so the owner can check (the tenant may have paid).
-    if (!hasAmount || !hasRef) {
+    // It looks like a slip, but we can't reconcile without an amount and either a
+    // ref or a date (reconcile dedupes ref-less slips on date + amount) — surface
+    // it so the owner can check (the tenant may have paid).
+    if (!hasAmount || (!hasRef && !(parsedDate || fallbackDate))) {
       return { ok: false, kind: 'not_found', message: 'slip fields incomplete', raw: fields };
     }
 

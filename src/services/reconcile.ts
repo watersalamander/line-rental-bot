@@ -2,6 +2,7 @@ import { db } from '../db/client';
 import { propertyLabel } from './labels';
 import type { Invoice, Lease, Property } from '../db/types';
 import type { SlipData } from '../slip/types';
+import { slipDay } from '../slip/ref';
 
 export type ReconStatus =
   | 'paid'
@@ -55,6 +56,54 @@ function invoiceStatusFor(paid: number, due: number): Invoice['status'] {
   return 'open';
 }
 
+async function findSlipTxnByRef(
+  landlordId: string,
+  ref: string,
+): Promise<{ id: string; txn_datetime: string | null } | null> {
+  const { data, error } = await db
+    .from('transactions')
+    .select('id, txn_datetime')
+    .eq('landlord_id', landlordId)
+    .eq('bank_txn_ref', ref)
+    .maybeSingle();
+  if (error) throw new Error(`reconcile/dedupe: ${error.message}`);
+  return (data as { id: string; txn_datetime: string | null } | null) ?? null;
+}
+
+/**
+ * Pick the bank_txn_ref to store for this slip and say whether it was already
+ * recorded. key=null → nothing to dedupe on (stored without a ref).
+ *   - Ref-less slip: dedupe on lease + Bangkok day + amount instead.
+ *   - Ref already stored, but on a different day: not the same slip — the ref
+ *     was misread (e.g. an account number that repeats every month). Don't
+ *     reject a real payment; store it under ref|day so a resend still dedupes.
+ */
+async function resolveDedupeKey(
+  landlordId: string,
+  leaseId: string,
+  slip: SlipData,
+  amount: number,
+): Promise<{ key: string | null; duplicate: boolean }> {
+  const day = slipDay(slip.transDatetime);
+
+  if (!slip.transRef) {
+    if (!day) return { key: null, duplicate: false };
+    const key = `noref:${leaseId}:${day}:${amount.toFixed(2)}`;
+    return { key, duplicate: (await findSlipTxnByRef(landlordId, key)) !== null };
+  }
+
+  const hit = await findSlipTxnByRef(landlordId, slip.transRef);
+  if (!hit) return { key: slip.transRef, duplicate: false };
+  const hitDay = slipDay(hit.txn_datetime);
+  if (!day || !hitDay || day === hitDay) return { key: slip.transRef, duplicate: true };
+
+  console.warn(
+    `[slip] ref ${slip.transRef} already on txn ${hit.id} dated ${hitDay}, but this slip is ${day} — treating as a new payment`,
+  );
+  const key = `${slip.transRef}|${day}`;
+  return { key, duplicate: (await findSlipTxnByRef(landlordId, key)) !== null };
+}
+
 interface ReconcileParams {
   landlordId: string;
   lease: Lease;
@@ -74,16 +123,11 @@ export async function reconcileSlip(params: ReconcileParams): Promise<ReconResul
   const suspect = !nameMatches(lease.expected_payer_name, slip.senderName);
 
   // 1. Duplicate guard on our own bank_txn_ref (spec §5.3).
-  if (slip.transRef) {
-    const { data: dup, error } = await db
-      .from('transactions')
-      .select('id')
-      .eq('landlord_id', landlordId)
-      .eq('bank_txn_ref', slip.transRef)
-      .maybeSingle();
-    if (error) throw new Error(`reconcile/dedupe: ${error.message}`);
-    if (dup) return { status: 'duplicate', amount, late: false, suspect, unit, duplicateRef: slip.transRef };
+  const dedupe = await resolveDedupeKey(landlordId, lease.id, slip, amount);
+  if (dedupe.duplicate) {
+    return { status: 'duplicate', amount, late: false, suspect, unit, duplicateRef: dedupe.key ?? undefined };
   }
+  const bankTxnRef = dedupe.key;
 
   // 2. Match the oldest still-owed invoice (FIFO — handles late catch-up).
   const invoice = await findOldestOpenInvoice(lease.id);
@@ -100,7 +144,7 @@ export async function reconcileSlip(params: ReconcileParams): Promise<ReconResul
       category: 'rent',
       amount,
       txnDatetime,
-      bankTxnRef: slip.transRef || null,
+      bankTxnRef,
       senderName: slip.senderName,
       raw: slip.raw,
     });
@@ -121,7 +165,7 @@ export async function reconcileSlip(params: ReconcileParams): Promise<ReconResul
     await insertTransaction({
       landlordId, propertyId: property.id, leaseId: lease.id, invoiceId: invoice.id,
       category: 'rent', amount: rentPortion > 0 ? rentPortion : amount, txnDatetime,
-      bankTxnRef: slip.transRef || null, senderName: slip.senderName, raw: slip.raw,
+      bankTxnRef, senderName: slip.senderName, raw: slip.raw,
     });
     if (excess > 0) {
       await insertTransaction({
@@ -144,7 +188,7 @@ export async function reconcileSlip(params: ReconcileParams): Promise<ReconResul
   await insertTransaction({
     landlordId, propertyId: property.id, leaseId: lease.id, invoiceId: invoice.id,
     category: 'rent', amount, txnDatetime,
-    bankTxnRef: slip.transRef || null, senderName: slip.senderName, raw: slip.raw,
+    bankTxnRef, senderName: slip.senderName, raw: slip.raw,
   });
   await updateInvoice(invoice.id, newPaid, invoiceStatusFor(newPaid, due));
 
